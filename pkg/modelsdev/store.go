@@ -30,6 +30,10 @@ const (
 	ModelsDevAPIURL = "https://" + APIHost + "/api.json"
 	CacheFileName   = "models_dev.json"
 	refreshInterval = 24 * time.Hour
+
+	// EnvModelsDev set to "off" (or "false", "0", "no") disables the catalog
+	// download: lookups use the on-disk cache, then the fallback catalog.
+	EnvModelsDev = "DOCKER_AGENT_MODELS_DEV"
 )
 
 // fetcher fetches the models.dev catalog. If etag is non-empty it is sent as
@@ -48,9 +52,10 @@ type Store struct {
 	// fetch retrieves the catalog from the network. It defaults to
 	// fetchFromAPI and is overridable via WithFetcher so tests can stub the
 	// network out without mutating package-level state.
-	fetch     fetcher
-	refreshMu sync.Mutex
-	mu        sync.Mutex
+	fetch            fetcher
+	downloadDisabled bool
+	refreshMu        sync.Mutex
+	mu               sync.Mutex
 	// db is the authoritative catalog from the full (fetch-eligible) load path.
 	db *Database
 	// cacheDB is a cache-only snapshot served to fetch-disallowed lookups. It is
@@ -69,6 +74,8 @@ type storeOptions struct {
 	knownProvider func(string) bool
 	fallback      func() *Database
 	fetch         fetcher
+	// nil defers to EnvModelsDev.
+	downloadDisabled *bool
 }
 
 // WithFallback supplies a catalog when neither cache nor network has data.
@@ -114,6 +121,15 @@ func WithKnownProvider(fn func(string) bool) Opt {
 	}
 }
 
+// WithDownloadDisabled controls whether the Store may download the catalog,
+// overriding EnvModelsDev. When disabled, lookups resolve from the on-disk
+// cache regardless of age, then from the WithFallback catalog.
+func WithDownloadDisabled(disabled bool) Opt {
+	return func(o *storeOptions) {
+		o.downloadDisabled = &disabled
+	}
+}
+
 // NewStore creates a new Store backed by an on-disk cache. By default the
 // cache lives at ~/.cagent/models_dev.json; use WithCache to override the
 // location. A cache/network miss uses WithFallback when configured, otherwise
@@ -140,12 +156,25 @@ func NewStore(opts ...Opt) (*Store, error) {
 	if fetch == nil {
 		fetch = fetchFromAPI
 	}
+	downloadDisabled := downloadDisabledByEnv()
+	if options.downloadDisabled != nil {
+		downloadDisabled = *options.downloadDisabled
+	}
 	return &Store{
-		cacheFile:     cacheFile,
-		knownProvider: options.knownProvider,
-		fallback:      options.fallback,
-		fetch:         fetch,
+		cacheFile:        cacheFile,
+		knownProvider:    options.knownProvider,
+		fallback:         options.fallback,
+		fetch:            fetch,
+		downloadDisabled: downloadDisabled,
 	}, nil
+}
+
+func downloadDisabledByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvModelsDev))) {
+	case "off", "false", "0", "no":
+		return true
+	}
+	return false
 }
 
 // NewDatabaseStore creates a Store pre-populated with the given database.
@@ -167,6 +196,10 @@ func (s *Store) GetDatabase(ctx context.Context) (*Database, error) {
 func (s *Store) getDatabase(ctx context.Context, allowFetch bool) *Database {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.downloadDisabled {
+		allowFetch = false
+	}
 
 	// The authoritative catalog, once loaded, serves every lookup — including
 	// fetch-disallowed ones, which then benefit from the fresher data.
@@ -203,6 +236,9 @@ func (s *Store) getDatabase(ctx context.Context, allowFetch bool) *Database {
 func (s *Store) Refresh(ctx context.Context) error {
 	if s.cacheFile == "" {
 		return errors.New("models.dev catalog refresh is unavailable for an in-memory store")
+	}
+	if s.downloadDisabled {
+		return fmt.Errorf("models.dev catalog download is disabled (%s=off)", EnvModelsDev)
 	}
 
 	// Serialize refreshes without blocking catalog readers during network I/O.
